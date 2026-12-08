@@ -83,6 +83,15 @@ export const useGlobalState = createGlobalState(
             contentType: 'text',
             content: "",
         });
+        const adminSendMailModel = useSessionStorage('sendMailByAdminModel', {
+            fromName: "",
+            fromMail: "",
+            toName: "",
+            toMail: "",
+            subject: "",
+            contentType: 'text',
+            content: "",
+        });
         const showAuth = ref(false);
         const showAddressCredential = ref(false);
         const showAdminAuth = ref(false);
@@ -163,6 +172,7 @@ export const useGlobalState = createGlobalState(
             loading,
             settings,
             sendMailModel,
+            adminSendMailModel,
             announcement,
             openSettings,
             showAuth,

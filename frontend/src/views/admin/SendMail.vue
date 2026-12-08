@@ -3,7 +3,6 @@ import '@wangeditor/editor/dist/css/style.css'
 import { Editor, Toolbar } from '@wangeditor/editor-for-vue'
 import { useScopedI18n } from '@/i18n/app'
 import { computed, onBeforeUnmount, ref, shallowRef } from 'vue'
-import { useSessionStorage } from '@vueuse/core'
 import { SendRound } from '@vicons/material'
 import { api } from '../../api'
 import ShadowHtmlComponent from '../../components/ShadowHtmlComponent.vue'
@@ -15,17 +14,7 @@ const message = useMessage()
 const isPreview = ref(false)
 const editorRef = shallowRef()
 const sending = ref(false)
-const { autoLoadRemoteImages, isDark } = useGlobalState()
-
-const sendMailModel = useSessionStorage('sendMailByAdminModel', {
-    fromName: "",
-    fromMail: "",
-    toName: "",
-    toMail: "",
-    subject: "",
-    contentType: 'text',
-    content: "",
-});
+const { autoLoadRemoteImages, isDark, adminSendMailModel: sendMailModel } = useGlobalState()
 
 const { t } = useScopedI18n('views.admin.SendMail')
 

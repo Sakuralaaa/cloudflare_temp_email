@@ -1,0 +1,612 @@
+<script setup>
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { useLocalStorage } from '@vueuse/core'
+import { useMessage } from 'naive-ui'
+import {
+  ReplyFilled, ForwardFilled, SendRound, CloseRound,
+  OpenInNewRound, MoreHorizRound
+} from '@vicons/material'
+import { useGlobalState } from '../store'
+import { utcToLocalDate } from '../utils'
+
+const props = defineProps({
+  mail: {
+    type: Object,
+    required: true
+  },
+  mode: {
+    type: String,
+    default: 'reply', // 'reply' | 'forward'
+  },
+  allowEditFrom: {
+    type: Boolean,
+    default: false,
+  },
+  onSend: {
+    type: Function,
+    required: true,
+  },
+  onClose: {
+    type: Function,
+    required: true,
+  },
+  onOpenFullEditor: {
+    type: Function,
+    default: null,
+  },
+})
+
+const message = useMessage()
+const { useUTCDate, preferredLocale } = useGlobalState()
+const isZh = computed(() => {
+  const loc = (preferredLocale.value || navigator.language || '').toLowerCase()
+  return loc.startsWith('zh')
+})
+
+const fromNameCache = useLocalStorage('inlineReplyFromNameCache', {})
+
+const rootEl = ref(null)
+const bodyInputRef = ref(null)
+const sending = ref(false)
+const showQuotedPreview = ref(false)
+const includeQuote = ref(true)
+const showExtraHeaders = ref(false)
+
+const fromMail = ref('')
+const fromName = ref('')
+const toMail = ref('')
+const toName = ref('')
+const subject = ref('')
+const content = ref('')
+
+const parseSender = (mail) => {
+  const rawSource = (mail?.source || '').trim()
+  const angleMatch = /^"?([^"<]+?)"?\s*<([^>]+)>$/.exec(rawSource)
+  if (angleMatch) {
+    return {
+      name: angleMatch[1].trim(),
+      email: angleMatch[2].trim(),
+    }
+  }
+  const emailInStr = /([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/.exec(rawSource)
+  if (emailInStr) {
+    return { name: '', email: emailInStr[1].trim() }
+  }
+  return { name: '', email: (mail?.originalSource || '').trim() }
+}
+
+const formatSubject = (rawSubject, mode) => {
+  const clean = (rawSubject || '').trim()
+  if (mode === 'forward') {
+    return /^(fwd?|转发)\s*[:：]/i.test(clean) ? clean : `Fwd: ${clean}`
+  }
+  return /^(re|回复)\s*[:：]/i.test(clean) ? clean : `Re: ${clean}`
+}
+
+const plainOriginalText = computed(() => {
+  const m = props.mail
+  if (!m) return ''
+  if (m.text && m.text.trim()) return m.text.trim()
+  if (m.message) {
+    try {
+      const div = document.createElement('div')
+      div.innerHTML = m.message
+      div.querySelectorAll('script, style').forEach(n => n.remove())
+      return (div.textContent || '').replace(/\n{3,}/g, '\n\n').trim()
+    } catch {
+      return ''
+    }
+  }
+  return ''
+})
+
+const quoteHeaderLine = computed(() => {
+  const dateStr = utcToLocalDate(props.mail?.created_at, useUTCDate.value)
+  const sender = props.mail?.source || props.mail?.originalSource || ''
+  if (props.mode === 'forward') {
+    return `---------- Forwarded message ----------\nFrom: ${sender}\nDate: ${dateStr}\nSubject: ${props.mail?.subject || ''}\nTo: ${props.mail?.address || ''}`
+  }
+  return `On ${dateStr}, ${sender} wrote:`
+})
+
+const formattedQuotedText = computed(() => {
+  const orig = plainOriginalText.value
+  if (!orig) return ''
+  if (props.mode === 'forward') {
+    return `${quoteHeaderLine.value}\n\n${orig}`
+  }
+  const quoted = orig.split('\n').map(line => `> ${line}`).join('\n')
+  return `${quoteHeaderLine.value}\n${quoted}`
+})
+
+const initFields = () => {
+  const m = props.mail
+  if (!m) return
+  const addr = (m.address || '').trim()
+  fromMail.value = addr
+  fromName.value = (addr && fromNameCache.value?.[addr.toLowerCase()]) || ''
+
+  if (props.mode === 'reply') {
+    const sender = parseSender(m)
+    toMail.value = sender.email
+    toName.value = sender.name
+  } else {
+    toMail.value = ''
+    toName.value = ''
+  }
+
+  subject.value = formatSubject(m.subject, props.mode)
+  content.value = ''
+  includeQuote.value = true
+  showQuotedPreview.value = true
+  showExtraHeaders.value = false
+}
+
+watch([() => props.mail?.id, () => props.mode], () => {
+  initFields()
+  nextTick(() => {
+    rootEl.value?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    bodyInputRef.value?.focus?.()
+  })
+}, { immediate: true })
+
+onMounted(() => {
+  nextTick(() => {
+    rootEl.value?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    bodyInputRef.value?.focus?.()
+  })
+})
+
+const buildFinalTextContent = () => {
+  const typed = (content.value || '').trimEnd()
+  if (!includeQuote.value || !formattedQuotedText.value) {
+    return typed
+  }
+  return typed
+    ? `${typed}\n\n${formattedQuotedText.value}`
+    : formattedQuotedText.value
+}
+
+const handleSend = async () => {
+  if (sending.value) return
+  const from = fromMail.value.trim()
+  const to = toMail.value.trim()
+  const subj = subject.value.trim()
+  const body = buildFinalTextContent()
+
+  if (props.allowEditFrom && !from) {
+    message.error(isZh.value ? '请填写发件邮箱' : 'Please enter sender email')
+    return
+  }
+  if (!to) {
+    message.error(isZh.value ? '请填写收件邮箱' : 'Please enter recipient email')
+    return
+  }
+  if (!subj) {
+    message.error(isZh.value ? '请填写邮件主题' : 'Please enter subject')
+    return
+  }
+  if (!content.value.trim() && props.mode === 'reply') {
+    message.error(isZh.value ? '请输入回复内容' : 'Please enter your reply')
+    return
+  }
+
+  const trimmedFromName = fromName.value.trim()
+  if (from && trimmedFromName) {
+    fromNameCache.value = {
+      ...fromNameCache.value,
+      [from.toLowerCase()]: trimmedFromName,
+    }
+  }
+
+  sending.value = true
+  try {
+    await props.onSend({
+      from_name: trimmedFromName,
+      from_mail: from,
+      to_name: toName.value.trim(),
+      to_mail: to,
+      subject: subj,
+      is_html: false,
+      content: body,
+    })
+    message.success(isZh.value ? '邮件已发送' : 'Email sent')
+    content.value = ''
+    props.onClose()
+  } catch (err) {
+    message.error(err?.message || (isZh.value ? '发送失败' : 'Failed to send'))
+  } finally {
+    sending.value = false
+  }
+}
+
+const handleOpenFull = () => {
+  if (!props.onOpenFullEditor) return
+  props.onOpenFullEditor({
+    fromName: fromName.value.trim(),
+    fromMail: fromMail.value.trim(),
+    toName: toName.value.trim(),
+    toMail: toMail.value.trim(),
+    subject: subject.value.trim(),
+    contentType: 'text',
+    content: buildFinalTextContent(),
+  })
+}
+
+const handleKeydown = (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+    e.preventDefault()
+    handleSend()
+  }
+}
+</script>
+
+<template>
+  <div ref="rootEl" class="inline-reply-card" @keydown="handleKeydown">
+    <!-- Top Header Bar -->
+    <div class="reply-card-header">
+      <div class="reply-mode-badge">
+        <n-icon :component="mode === 'forward' ? ForwardFilled : ReplyFilled" :size="16" />
+        <span>{{ mode === 'forward' ? (isZh ? '转发邮件' : 'Forward') : (isZh ? '快捷回复' : 'Reply') }}</span>
+      </div>
+      <div class="reply-header-actions">
+        <button
+          type="button"
+          class="reply-text-btn"
+          @click="showExtraHeaders = !showExtraHeaders"
+        >
+          {{ showExtraHeaders ? (isZh ? '收起发件设置' : 'Hide options') : (isZh ? '发件人/主题' : 'From / Subject') }}
+        </button>
+        <button
+          v-if="onOpenFullEditor"
+          type="button"
+          class="reply-text-btn"
+          @click="handleOpenFull"
+          :title="isZh ? '切换到完整发信编辑器（支持富文本/HTML）' : 'Open in full composer'"
+        >
+          <n-icon :component="OpenInNewRound" :size="14" />
+          <span>{{ isZh ? '完整编辑器' : 'Full editor' }}</span>
+        </button>
+        <button
+          type="button"
+          class="reply-close-btn"
+          @click="onClose"
+          :aria-label="isZh ? '关闭回复框' : 'Close'"
+        >
+          <n-icon :component="CloseRound" :size="16" />
+        </button>
+      </div>
+    </div>
+
+    <!-- Compact Recipient Summary Row (always visible) -->
+    <div class="reply-meta-rows">
+      <div class="reply-meta-row">
+        <span class="meta-label">{{ isZh ? '发往' : 'To' }}</span>
+        <n-input
+          v-model:value="toMail"
+          size="small"
+          :placeholder="isZh ? '收件人邮箱地址' : 'Recipient email address'"
+          class="meta-input"
+        />
+      </div>
+
+      <div v-if="!showExtraHeaders" class="reply-meta-summary" @click="showExtraHeaders = true">
+        <span>{{ isZh ? '发件邮箱' : 'From' }}: <strong>{{ fromMail || '—' }}</strong><template v-if="fromName"> ({{ fromName }})</template></span>
+        <span class="meta-dot">·</span>
+        <span class="meta-subj-preview">{{ subject }}</span>
+      </div>
+
+      <template v-else>
+        <div class="reply-meta-row split-row">
+          <div class="reply-meta-field">
+            <span class="meta-label">{{ isZh ? '发件邮箱' : 'From' }}</span>
+            <n-input
+              v-model:value="fromMail"
+              size="small"
+              :disabled="!allowEditFrom"
+              :placeholder="isZh ? '发件邮箱地址' : 'Sender email'"
+            />
+          </div>
+          <div class="reply-meta-field">
+            <span class="meta-label">{{ isZh ? '发件昵称' : 'Name' }}</span>
+            <n-input
+              v-model:value="fromName"
+              size="small"
+              :placeholder="isZh ? '可选，如 Patryk Stosz' : 'Optional display name'"
+            />
+          </div>
+        </div>
+        <div class="reply-meta-row">
+          <span class="meta-label">{{ isZh ? '主题' : 'Subject' }}</span>
+          <n-input
+            v-model:value="subject"
+            size="small"
+            :placeholder="isZh ? '邮件主题' : 'Subject'"
+          />
+        </div>
+      </template>
+    </div>
+
+    <!-- Main Reply Body -->
+    <div class="reply-editor-area">
+      <n-input
+        ref="bodyInputRef"
+        v-model:value="content"
+        type="textarea"
+        :autosize="{ minRows: 5, maxRows: 14 }"
+        :placeholder="mode === 'forward'
+          ? (isZh ? '可添加转发附言（Ctrl/Cmd + Enter 直接发送）...' : 'Add a message (Ctrl/Cmd + Enter to send)...')
+          : (isZh ? '直接输入回复内容，上方可随时对照原文（Ctrl/Cmd + Enter 发送）...' : 'Write your reply here (Ctrl/Cmd + Enter to send)...')"
+        class="reply-textarea"
+      />
+
+      <!-- Gmail-style collapsible quoted context -->
+      <div v-if="formattedQuotedText" class="quote-section">
+        <div class="quote-controls">
+          <button
+            type="button"
+            class="quote-dots-btn"
+            @click="showQuotedPreview = !showQuotedPreview"
+            :title="showQuotedPreview ? (isZh ? '折叠引用原文' : 'Hide quoted text') : (isZh ? '展开引用原文' : 'Show quoted text')"
+          >
+            <n-icon :component="MoreHorizRound" :size="16" />
+          </button>
+          <n-checkbox v-model:checked="includeQuote" size="small">
+            <span class="quote-check-label">{{ isZh ? '发送时附带原文引用' : 'Include quoted message' }}</span>
+          </n-checkbox>
+        </div>
+        <pre v-if="showQuotedPreview && includeQuote" class="quote-preview">{{ formattedQuotedText }}</pre>
+      </div>
+    </div>
+
+    <!-- Footer Action Bar -->
+    <div class="reply-card-footer">
+      <div class="reply-footer-left">
+        <n-button
+          type="primary"
+          size="medium"
+          :loading="sending"
+          @click="handleSend"
+        >
+          <template #icon><n-icon :component="SendRound" /></template>
+          {{ isZh ? '发送' : 'Send' }}
+        </n-button>
+        <span class="shortcut-hint">Ctrl/⌘ + Enter</span>
+      </div>
+      <n-button quaternary size="small" @click="onClose">
+        {{ isZh ? '取消' : 'Discard' }}
+      </n-button>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.inline-reply-card {
+  margin-top: 18px;
+  border-radius: 14px;
+  border: 1px solid var(--app-accent-border, var(--app-border-strong));
+  background: var(--app-surface);
+  box-shadow: 0 6px 24px rgba(15, 23, 42, 0.06);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.reply-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px;
+  background: var(--app-surface-subtle);
+  border-bottom: 1px solid var(--app-border);
+}
+
+.reply-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--app-accent);
+}
+
+.reply-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.reply-text-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--app-text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+
+.reply-text-btn:hover {
+  background: var(--app-surface-hover);
+  color: var(--app-text);
+}
+
+.reply-close-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--app-text-secondary);
+  cursor: pointer;
+}
+
+.reply-close-btn:hover {
+  background: var(--app-surface-hover);
+  color: var(--app-text);
+}
+
+.reply-meta-rows {
+  padding: 10px 14px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-bottom: 1px solid var(--app-border);
+}
+
+.reply-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.reply-meta-row.split-row {
+  display: grid;
+  grid-template-columns: 1.2fr 1fr;
+  gap: 10px;
+}
+
+.reply-meta-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.meta-label {
+  font-size: 12px;
+  color: var(--app-text-tertiary);
+  white-space: nowrap;
+  min-width: 48px;
+}
+
+.reply-meta-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--app-text-secondary);
+  padding: 2px 0 4px;
+  cursor: pointer;
+}
+
+.reply-meta-summary:hover {
+  color: var(--app-text);
+}
+
+.meta-dot {
+  color: var(--app-text-tertiary);
+}
+
+.meta-subj-preview {
+  color: var(--app-text-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 420px;
+}
+
+.reply-editor-area {
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.reply-textarea :deep(textarea) {
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+.quote-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.quote-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.quote-dots-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 20px;
+  border-radius: 6px;
+  border: 1px solid var(--app-border);
+  background: var(--app-surface-subtle);
+  color: var(--app-text-secondary);
+  cursor: pointer;
+}
+
+.quote-dots-btn:hover {
+  background: var(--app-surface-hover);
+  color: var(--app-text);
+}
+
+.quote-check-label {
+  font-size: 12px;
+  color: var(--app-text-secondary);
+}
+
+.quote-preview {
+  margin: 0;
+  padding: 10px 12px;
+  border-left: 3px solid var(--app-border-strong);
+  background: var(--app-surface-subtle);
+  border-radius: 0 8px 8px 0;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--app-text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.reply-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  border-top: 1px solid var(--app-border);
+  background: var(--app-surface-subtle);
+}
+
+.reply-footer-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.shortcut-hint {
+  font-size: 11.5px;
+  color: var(--app-text-tertiary);
+}
+
+@media (max-width: 640px) {
+  .reply-meta-row.split-row {
+    grid-template-columns: 1fr;
+  }
+  .shortcut-hint {
+    display: none;
+  }
+  .meta-subj-preview {
+    max-width: 100%;
+  }
+}
+</style>

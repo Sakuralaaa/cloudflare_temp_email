@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
-import { useLocalStorage, useSessionStorage } from '@vueuse/core';
+import { useLocalStorage } from '@vueuse/core';
 import { useScopedI18n } from '@/i18n/app'
 import { StarRound, StarBorderRound, SearchRound, FilterAltOutlined, CloseRound } from '@vicons/material'
 
@@ -15,23 +15,20 @@ const props = defineProps({
     }
 })
 
-const { adminMailTabAddress, openSettings } = useGlobalState()
+const { adminMailTabAddress, openSettings, adminSendMailModel } = useGlobalState()
 const { t } = useScopedI18n('views.admin.Mails')
 
-const adminSendMailModel = useSessionStorage('sendMailByAdminModel', {
-    fromName: '',
-    fromMail: '',
-    toName: '',
-    toMail: '',
-    subject: '',
-    contentType: 'text',
-    content: '',
-})
+const sendAdminMail = async (payload) => {
+    await api.fetch(`/admin/send_mail`, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+    })
+}
 
 const handleAdminReply = (mail, model) => {
     adminSendMailModel.value = {
         ...model,
-        fromMail: mail?.address || '',
+        fromMail: model?.fromMail || mail?.address || '',
     }
     props.onCompose?.()
 }
@@ -39,7 +36,7 @@ const handleAdminReply = (mail, model) => {
 const handleAdminForward = (mail, model) => {
     adminSendMailModel.value = {
         ...model,
-        fromMail: mail?.address || '',
+        fromMail: model?.fromMail || mail?.address || '',
     }
     props.onCompose?.()
 }
@@ -370,9 +367,11 @@ const deleteMail = async (curMailId) => {
         <MailBox
             :key="mailBoxKey"
             :enableUserDeleteEmail="true"
-            :showReply="Boolean(onCompose)"
-            :onReplyMail="handleAdminReply"
-            :onForwardMail="handleAdminForward"
+            :showReply="true"
+            :allowEditFrom="true"
+            :sendMailHandler="sendAdminMail"
+            :onReplyMail="onCompose ? handleAdminReply : null"
+            :onForwardMail="onCompose ? handleAdminForward : null"
             :fetchMailData="fetchMailData"
             :deleteMail="deleteMail"
             :showFilterInput="true"

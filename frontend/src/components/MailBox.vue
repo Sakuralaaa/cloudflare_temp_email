@@ -10,9 +10,10 @@ import {
 } from '@vicons/material'
 import { useIsMobile } from '../utils/composables'
 import { processItem } from '../utils/email-parser'
-import { buildReplyModel, buildForwardModel } from '../utils/mail-actions'
+import { api } from '../api'
 import MailContentRenderer from "./MailContentRenderer.vue";
 import MailSummary from "./MailSummary.vue";
+import InlineReplyComposer from "./InlineReplyComposer.vue";
 
 const message = useMessage()
 const isMobile = useIsMobile()
@@ -73,6 +74,14 @@ const props = defineProps({
   onForwardMail: {
     type: Function,
     default: null
+  },
+  sendMailHandler: {
+    type: Function,
+    default: null
+  },
+  allowEditFrom: {
+    type: Boolean,
+    default: false
   },
 })
 
@@ -292,23 +301,49 @@ const deleteMail = async () => {
   }
 };
 
+const inlineComposeMode = ref(null); // null | 'reply' | 'forward'
+watch(() => curMail.value?.id, () => {
+  inlineComposeMode.value = null;
+});
+
 const replyMail = async () => {
-  const model = buildReplyModel(curMail.value, t);
-  if (props.onReplyMail) {
-    props.onReplyMail(curMail.value, model);
-    return;
-  }
-  sendMailModel.value = model;
-  indexTab.value = 'sendmail';
+  inlineComposeMode.value = 'reply';
 };
 
 const forwardMail = async () => {
-  const model = buildForwardModel(curMail.value, t);
-  if (props.onForwardMail) {
-    props.onForwardMail(curMail.value, model);
+  inlineComposeMode.value = 'forward';
+};
+
+const handleInlineSend = async (payload) => {
+  if (props.sendMailHandler) {
+    await props.sendMailHandler(payload);
     return;
   }
-  sendMailModel.value = model;
+  await api.fetch('/api/send_mail', {
+    method: 'POST',
+    body: JSON.stringify({
+      from_name: payload.from_name,
+      to_name: payload.to_name,
+      to_mail: payload.to_mail,
+      subject: payload.subject,
+      is_html: payload.is_html,
+      content: payload.content,
+    }),
+  });
+};
+
+const handleOpenFullEditor = (draft) => {
+  const mode = inlineComposeMode.value;
+  inlineComposeMode.value = null;
+  if (mode === 'forward' && props.onForwardMail) {
+    props.onForwardMail(curMail.value, draft);
+    return;
+  }
+  if (props.onReplyMail) {
+    props.onReplyMail(curMail.value, draft);
+    return;
+  }
+  sendMailModel.value = draft;
   indexTab.value = 'sendmail';
 };
 
@@ -573,6 +608,15 @@ onBeforeUnmount(() => {
                   :onForward="forwardMail"
                   :onSaveToS3="saveToS3Proxy"
                 />
+                <InlineReplyComposer
+                  v-if="showReply && inlineComposeMode && curMail"
+                  :mail="curMail"
+                  :mode="inlineComposeMode"
+                  :allowEditFrom="allowEditFrom"
+                  :onSend="handleInlineSend"
+                  :onClose="() => { inlineComposeMode = null }"
+                  :onOpenFullEditor="handleOpenFullEditor"
+                />
               </div>
             </template>
 
@@ -771,6 +815,15 @@ onBeforeUnmount(() => {
               :onReply="replyMail"
               :onForward="forwardMail"
               :onSaveToS3="saveToS3Proxy"
+            />
+            <InlineReplyComposer
+              v-if="showReply && inlineComposeMode && curMail"
+              :mail="curMail"
+              :mode="inlineComposeMode"
+              :allowEditFrom="allowEditFrom"
+              :onSend="handleInlineSend"
+              :onClose="() => { inlineComposeMode = null }"
+              :onOpenFullEditor="handleOpenFullEditor"
             />
           </div>
         </div>
