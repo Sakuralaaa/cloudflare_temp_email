@@ -2,12 +2,14 @@
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { useLocalStorage } from '@vueuse/core'
 import { useMessage } from 'naive-ui'
+import DOMPurify from 'dompurify'
 import {
   ReplyFilled, ForwardFilled, SendRound, CloseRound,
   OpenInNewRound, MoreHorizRound
 } from '@vicons/material'
 import { useGlobalState } from '../store'
 import { utcToLocalDate } from '../utils'
+import ShadowHtmlComponent from './ShadowHtmlComponent.vue'
 
 const props = defineProps({
   mail: {
@@ -83,16 +85,35 @@ const formatSubject = (rawSubject, mode) => {
   return /^(re|回复)\s*[:：]/i.test(clean) ? clean : `Re: ${clean}`
 }
 
+const escapeHtml = (str) => String(str ?? '')
+  .replaceAll('&', '&amp;')
+  .replaceAll('<', '&lt;')
+  .replaceAll('>', '&gt;')
+  .replaceAll('"', '&quot;')
+  .replaceAll("'", '&#39;')
+
+const hasHtmlOriginal = computed(() => {
+  const html = props.mail?.message || ''
+  return Boolean(html && /<[a-z][\s\S]*>/i.test(html))
+})
+
+const sanitizedQuotedHtml = computed(() => {
+  if (!hasHtmlOriginal.value) return ''
+  return DOMPurify.sanitize(props.mail.message)
+})
+
 const plainOriginalText = computed(() => {
   const m = props.mail
   if (!m) return ''
-  if (m.text && m.text.trim()) return m.text.trim()
+  if (m.text && m.text.trim()) {
+    return m.text.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
+  }
   if (m.message) {
     try {
       const div = document.createElement('div')
       div.innerHTML = m.message
       div.querySelectorAll('script, style').forEach(n => n.remove())
-      return (div.textContent || '').replace(/\n{3,}/g, '\n\n').trim()
+      return (div.textContent || '').replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
     } catch {
       return ''
     }
@@ -118,6 +139,8 @@ const formattedQuotedText = computed(() => {
   const quoted = orig.split('\n').map(line => `> ${line}`).join('\n')
   return `${quoteHeaderLine.value}\n${quoted}`
 })
+
+const hasQuotedContent = computed(() => Boolean(sanitizedQuotedHtml.value || formattedQuotedText.value))
 
 const initFields = () => {
   const m = props.mail
@@ -157,14 +180,26 @@ onMounted(() => {
   })
 })
 
-const buildFinalTextContent = () => {
+const buildFinalPayloadContent = () => {
   const typed = (content.value || '').trimEnd()
-  if (!includeQuote.value || !formattedQuotedText.value) {
-    return typed
+  if (includeQuote.value && hasHtmlOriginal.value && sanitizedQuotedHtml.value) {
+    const typedHtml = typed
+      ? `<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:14px;line-height:1.6;">${escapeHtml(typed).replace(/\n/g, '<br>')}</div>`
+      : ''
+    const headerHtml = `<div style="color:#555;font-size:12px;margin-bottom:8px;">${escapeHtml(quoteHeaderLine.value).replace(/\n/g, '<br>')}</div>`
+    const quoteHtml = `<div class="gmail_quote" style="margin-top:16px;">${headerHtml}<blockquote style="margin:0 0 0 0.8ex;border-left:2px solid #ccc;padding-left:1ex;">${sanitizedQuotedHtml.value}</blockquote></div>`
+    return {
+      isHtml: true,
+      content: `${typedHtml}${quoteHtml}`,
+    }
   }
-  return typed
-    ? `${typed}\n\n${formattedQuotedText.value}`
-    : formattedQuotedText.value
+  if (!includeQuote.value || !formattedQuotedText.value) {
+    return { isHtml: false, content: typed }
+  }
+  return {
+    isHtml: false,
+    content: typed ? `${typed}\n\n${formattedQuotedText.value}` : formattedQuotedText.value,
+  }
 }
 
 const handleSend = async () => {
@@ -172,7 +207,7 @@ const handleSend = async () => {
   const from = fromMail.value.trim()
   const to = toMail.value.trim()
   const subj = subject.value.trim()
-  const body = buildFinalTextContent()
+  const finalBody = buildFinalPayloadContent()
 
   if (props.allowEditFrom && !from) {
     message.error(isZh.value ? '请填写发件邮箱' : 'Please enter sender email')
@@ -207,8 +242,8 @@ const handleSend = async () => {
       to_name: toName.value.trim(),
       to_mail: to,
       subject: subj,
-      is_html: false,
-      content: body,
+      is_html: finalBody.isHtml,
+      content: finalBody.content,
     })
     message.success(isZh.value ? '邮件已发送' : 'Email sent')
     content.value = ''
@@ -222,14 +257,15 @@ const handleSend = async () => {
 
 const handleOpenFull = () => {
   if (!props.onOpenFullEditor) return
+  const finalBody = buildFinalPayloadContent()
   props.onOpenFullEditor({
     fromName: fromName.value.trim(),
     fromMail: fromMail.value.trim(),
     toName: toName.value.trim(),
     toMail: toMail.value.trim(),
     subject: subject.value.trim(),
-    contentType: 'text',
-    content: buildFinalTextContent(),
+    contentType: finalBody.isHtml ? 'html' : 'text',
+    content: finalBody.content,
   })
 }
 
@@ -341,7 +377,7 @@ const handleKeydown = (e) => {
       />
 
       <!-- Gmail-style collapsible quoted context -->
-      <div v-if="formattedQuotedText" class="quote-section">
+      <div v-if="hasQuotedContent" class="quote-section">
         <div class="quote-controls">
           <button
             type="button"
@@ -355,7 +391,13 @@ const handleKeydown = (e) => {
             <span class="quote-check-label">{{ isZh ? '发送时附带原文引用' : 'Include quoted message' }}</span>
           </n-checkbox>
         </div>
-        <pre v-if="showQuotedPreview && includeQuote" class="quote-preview">{{ formattedQuotedText }}</pre>
+        <div v-if="showQuotedPreview && includeQuote" class="quote-preview-box">
+          <div class="quote-header-line">{{ quoteHeaderLine }}</div>
+          <div v-if="hasHtmlOriginal" class="quote-html-body">
+            <ShadowHtmlComponent :htmlContent="sanitizedQuotedHtml" />
+          </div>
+          <pre v-else class="quote-preview">{{ formattedQuotedText }}</pre>
+        </div>
       </div>
     </div>
 
@@ -562,20 +604,39 @@ const handleKeydown = (e) => {
   color: var(--app-text-secondary);
 }
 
-.quote-preview {
-  margin: 0;
+.quote-preview-box {
   padding: 10px 12px;
   border-left: 3px solid var(--app-border-strong);
   background: var(--app-surface-subtle);
   border-radius: 0 8px 8px 0;
+  max-height: 240px;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.quote-header-line {
+  font-size: 12px;
+  color: var(--app-text-tertiary);
+  white-space: pre-wrap;
+  margin-bottom: 8px;
+}
+
+.quote-html-body {
+  background: #ffffff;
+  border-radius: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--app-border);
+  overflow-x: auto;
+}
+
+.quote-preview {
+  margin: 0;
   font-family: inherit;
   font-size: 12px;
   line-height: 1.55;
   color: var(--app-text-secondary);
   white-space: pre-wrap;
   word-break: break-word;
-  max-height: 180px;
-  overflow-y: auto;
 }
 
 .reply-card-footer {
