@@ -18,11 +18,15 @@ const props = defineProps({
   },
   mode: {
     type: String,
-    default: 'reply', // 'reply' | 'forward'
+    default: 'reply', // 'reply' | 'followup' | 'forward'
   },
   allowEditFrom: {
     type: Boolean,
     default: false,
+  },
+  fetchLatestSent: {
+    type: Function,
+    default: null,
   },
   onSend: {
     type: Function,
@@ -50,9 +54,11 @@ const fromNameCache = useLocalStorage('inlineReplyFromNameCache', {})
 const rootEl = ref(null)
 const bodyInputRef = ref(null)
 const sending = ref(false)
-const showQuotedPreview = ref(false)
+const showQuotedPreview = ref(true)
 const includeQuote = ref(true)
 const showExtraHeaders = ref(false)
+const latestSentMail = ref(null)
+const quoteSourceMode = ref('original') // 'original' | 'latestSent'
 
 const fromMail = ref('')
 const fromName = ref('')
@@ -61,19 +67,22 @@ const toName = ref('')
 const subject = ref('')
 const content = ref('')
 
-const parseSender = (mail) => {
-  const rawSource = (mail?.source || '').trim()
-  const angleMatch = /^"?([^"<]+?)"?\s*<([^>]+)>$/.exec(rawSource)
+const parseEmailAddress = (raw) => {
+  const str = (raw || '').trim()
+  const angleMatch = /^"?([^"<]+?)"?\s*<([^>]+)>$/.exec(str)
   if (angleMatch) {
-    return {
-      name: angleMatch[1].trim(),
-      email: angleMatch[2].trim(),
-    }
+    return { name: angleMatch[1].trim(), email: angleMatch[2].trim() }
   }
-  const emailInStr = /([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/.exec(rawSource)
+  const emailInStr = /([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/.exec(str)
   if (emailInStr) {
     return { name: '', email: emailInStr[1].trim() }
   }
+  return { name: '', email: '' }
+}
+
+const parseSender = (mail) => {
+  const parsed = parseEmailAddress(mail?.source)
+  if (parsed.email) return parsed
   return { name: '', email: (mail?.originalSource || '').trim() }
 }
 
@@ -92,26 +101,41 @@ const escapeHtml = (str) => String(str ?? '')
   .replaceAll('"', '&quot;')
   .replaceAll("'", '&#39;')
 
+// Active mail object being quoted: either the latest follow-up we sent, or the current mail
+const activeQuoteMail = computed(() => {
+  if (props.mode === 'reply' && quoteSourceMode.value === 'latestSent' && latestSentMail.value) {
+    return latestSentMail.value
+  }
+  return props.mail
+})
+
 const hasHtmlOriginal = computed(() => {
-  const html = props.mail?.message || ''
+  const m = activeQuoteMail.value
+  if (!m) return false
+  if (m.is_html === true) return Boolean(m.message || m.content)
+  if (m.is_html === false) return false
+  const html = m.message || ''
   return Boolean(html && /<[a-z][\s\S]*>/i.test(html))
 })
 
 const sanitizedQuotedHtml = computed(() => {
   if (!hasHtmlOriginal.value) return ''
-  return DOMPurify.sanitize(props.mail.message)
+  const rawHtml = activeQuoteMail.value?.message || activeQuoteMail.value?.content || ''
+  return DOMPurify.sanitize(rawHtml)
 })
 
 const plainOriginalText = computed(() => {
-  const m = props.mail
+  const m = activeQuoteMail.value
   if (!m) return ''
-  if (m.text && m.text.trim()) {
-    return m.text.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
+  const plainCandidate = m.is_html === false ? (m.content || m.text) : m.text
+  if (plainCandidate && plainCandidate.trim()) {
+    return plainCandidate.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
   }
-  if (m.message) {
+  const htmlCandidate = m.message || m.content || ''
+  if (htmlCandidate) {
     try {
       const div = document.createElement('div')
-      div.innerHTML = m.message
+      div.innerHTML = htmlCandidate
       div.querySelectorAll('script, style').forEach(n => n.remove())
       return (div.textContent || '').replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
     } catch {
@@ -122,10 +146,12 @@ const plainOriginalText = computed(() => {
 })
 
 const quoteHeaderLine = computed(() => {
-  const dateStr = utcToLocalDate(props.mail?.created_at, useUTCDate.value)
-  const sender = props.mail?.source || props.mail?.originalSource || ''
+  const m = activeQuoteMail.value
+  const dateStr = utcToLocalDate(m?.created_at, useUTCDate.value)
+  const sender = m?.source || m?.originalSource || (m?.from_name ? `${m.from_name} <${m.address}>` : m?.address) || ''
   if (props.mode === 'forward') {
-    return `---------- Forwarded message ----------\nFrom: ${sender}\nDate: ${dateStr}\nSubject: ${props.mail?.subject || ''}\nTo: ${props.mail?.address || ''}`
+    const toStr = m?.to_mail || m?.address || ''
+    return `---------- Forwarded message ----------\nFrom: ${sender}\nDate: ${dateStr}\nSubject: ${m?.subject || ''}\nTo: ${toStr}`
   }
   return `On ${dateStr}, ${sender} wrote:`
 })
@@ -142,17 +168,40 @@ const formattedQuotedText = computed(() => {
 
 const hasQuotedContent = computed(() => Boolean(sanitizedQuotedHtml.value || formattedQuotedText.value))
 
+let sentLookupToken = 0
+const detectLatestSentFollowup = async (fromAddr, toAddr, currentMail) => {
+  latestSentMail.value = null
+  quoteSourceMode.value = 'original'
+  if (props.mode !== 'reply' || !props.fetchLatestSent || !fromAddr || !toAddr) return
+  const token = ++sentLookupToken
+  try {
+    const found = await props.fetchLatestSent(fromAddr, toAddr, currentMail)
+    if (token !== sentLookupToken || !found) return
+    latestSentMail.value = found
+    quoteSourceMode.value = 'latestSent'
+    if (found.from_name && !fromName.value.trim()) {
+      fromName.value = found.from_name
+    }
+  } catch {
+    // non-fatal: keep quoting original received mail
+  }
+}
+
 const initFields = () => {
   const m = props.mail
   if (!m) return
   const addr = (m.address || '').trim()
   fromMail.value = addr
-  fromName.value = (addr && fromNameCache.value?.[addr.toLowerCase()]) || ''
+  fromName.value = (m.from_name || '').trim() || (addr && fromNameCache.value?.[addr.toLowerCase()]) || ''
 
   if (props.mode === 'reply') {
     const sender = parseSender(m)
     toMail.value = sender.email
     toName.value = sender.name
+  } else if (props.mode === 'followup') {
+    const recipient = parseEmailAddress(m.to_email_bare || m.to_mail)
+    toMail.value = recipient.email || (m.to_email_bare || '').trim()
+    toName.value = (m.to_name_bare || '').trim() || recipient.name
   } else {
     toMail.value = ''
     toName.value = ''
@@ -163,6 +212,7 @@ const initFields = () => {
   includeQuote.value = true
   showQuotedPreview.value = true
   showExtraHeaders.value = false
+  detectLatestSentFollowup(fromMail.value, toMail.value, m)
 }
 
 watch([() => props.mail?.id, () => props.mode], () => {
@@ -221,7 +271,7 @@ const handleSend = async () => {
     message.error(isZh.value ? '请填写邮件主题' : 'Please enter subject')
     return
   }
-  if (!content.value.trim() && props.mode === 'reply') {
+  if (!content.value.trim() && (props.mode === 'reply' || props.mode === 'followup')) {
     message.error(isZh.value ? '请输入回复内容' : 'Please enter your reply')
     return
   }
@@ -283,7 +333,13 @@ const handleKeydown = (e) => {
     <div class="reply-card-header">
       <div class="reply-mode-badge">
         <n-icon :component="mode === 'forward' ? ForwardFilled : ReplyFilled" :size="16" />
-        <span>{{ mode === 'forward' ? (isZh ? '转发邮件' : 'Forward') : (isZh ? '快捷回复' : 'Reply') }}</span>
+        <span>{{
+          mode === 'forward'
+            ? (isZh ? '转发邮件' : 'Forward')
+            : mode === 'followup'
+              ? (isZh ? '继续跟进 / 回复' : 'Follow up')
+              : (isZh ? '快捷回复' : 'Reply')
+        }}</span>
       </div>
       <div class="reply-header-actions">
         <button
@@ -375,6 +431,30 @@ const handleKeydown = (e) => {
           : (isZh ? '直接输入回复内容，上方可随时对照原文（Ctrl/Cmd + Enter 发送）...' : 'Write your reply here (Ctrl/Cmd + Enter to send)...')"
         class="reply-textarea"
       />
+
+      <!-- Auto-detected prior sent follow-up banner -->
+      <div v-if="mode === 'reply' && latestSentMail" class="sent-chain-banner">
+        <span>
+          {{ quoteSourceMode === 'latestSent'
+            ? (isZh
+                ? `已自动接续你于 ${utcToLocalDate(latestSentMail.created_at, useUTCDate)} 发给对方的上一封邮件`
+                : `Quoting your latest sent email from ${utcToLocalDate(latestSentMail.created_at, useUTCDate)}`)
+            : (isZh
+                ? `你已于 ${utcToLocalDate(latestSentMail.created_at, useUTCDate)} 发过一封跟进邮件`
+                : `You sent a follow-up on ${utcToLocalDate(latestSentMail.created_at, useUTCDate)}`)
+          }}
+        </span>
+        <button
+          type="button"
+          class="chain-switch-btn"
+          @click="quoteSourceMode = quoteSourceMode === 'latestSent' ? 'original' : 'latestSent'"
+        >
+          {{ quoteSourceMode === 'latestSent'
+            ? (isZh ? '改回仅引用对方原信' : 'Quote received mail instead')
+            : (isZh ? '切回引用我上一封去信' : 'Quote my last sent mail')
+          }}
+        </button>
+      </div>
 
       <!-- Gmail-style collapsible quoted context -->
       <div v-if="hasQuotedContent" class="quote-section">
@@ -567,6 +647,35 @@ const handleKeydown = (e) => {
 .reply-textarea :deep(textarea) {
   font-size: 14px;
   line-height: 1.6;
+}
+
+.sent-chain-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 7px 11px;
+  border-radius: 8px;
+  background: var(--app-accent-soft);
+  border: 1px solid var(--app-accent-border);
+  font-size: 12px;
+  color: var(--app-text-secondary);
+}
+
+.chain-switch-btn {
+  border: none;
+  background: transparent;
+  color: var(--app-accent);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: 4px;
+}
+
+.chain-switch-btn:hover {
+  text-decoration: underline;
 }
 
 .quote-section {

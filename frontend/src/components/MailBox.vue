@@ -79,6 +79,10 @@ const props = defineProps({
     type: Function,
     default: null
   },
+  fetchLatestSentHandler: {
+    type: Function,
+    default: null
+  },
   allowEditFrom: {
     type: Boolean,
     default: false
@@ -312,6 +316,59 @@ const replyMail = async () => {
 
 const forwardMail = async () => {
   inlineComposeMode.value = 'forward';
+};
+
+const parseUtcMillis = (ts) => {
+  if (!ts) return 0;
+  const s = String(ts).trim();
+  const iso = s.includes('T') ? s : s.replace(' ', 'T') + (s.endsWith('Z') ? '' : 'Z');
+  const t = Date.parse(iso);
+  return Number.isFinite(t) ? t : 0;
+};
+
+const pickLatestSentMatch = (results, toAddr, receivedMail) => {
+  if (!Array.isArray(results) || !toAddr) return null;
+  const targetTo = toAddr.trim().toLowerCase();
+  const receivedTs = parseUtcMillis(receivedMail?.created_at);
+  for (const row of results) {
+    try {
+      const parsed = JSON.parse(row.raw || '{}');
+      const sentTo = (parsed.to_mail || '').trim().toLowerCase();
+      if (!sentTo || sentTo !== targetTo) continue;
+      const sentTs = parseUtcMillis(row.created_at);
+      if (receivedTs > 0 && sentTs > 0 && sentTs < receivedTs) continue;
+      const isHtml = Boolean(parsed.is_html);
+      const fromName = parsed.from_name || '';
+      return {
+        id: row.id,
+        address: row.address || '',
+        from_name: fromName,
+        to_mail: parsed.to_mail || '',
+        subject: parsed.subject || '',
+        is_html: isHtml,
+        content: parsed.content || '',
+        message: isHtml ? (parsed.content || '') : '',
+        text: isHtml ? '' : (parsed.content || ''),
+        source: fromName ? `${fromName} <${row.address}>` : (row.address || ''),
+        created_at: row.created_at,
+      };
+    } catch {
+      continue;
+    }
+  }
+  return null;
+};
+
+const resolveLatestSent = async (fromAddr, toAddr, receivedMail) => {
+  if (props.fetchLatestSentHandler) {
+    return await props.fetchLatestSentHandler(fromAddr, toAddr, receivedMail, pickLatestSentMatch);
+  }
+  try {
+    const res = await api.fetch(`/api/sendbox?limit=20&offset=0`, { showLoading: false });
+    return pickLatestSentMatch(res?.results || [], toAddr, receivedMail);
+  } catch {
+    return null;
+  }
 };
 
 const handleInlineSend = async (payload) => {
@@ -613,6 +670,7 @@ onBeforeUnmount(() => {
                   :mail="curMail"
                   :mode="inlineComposeMode"
                   :allowEditFrom="allowEditFrom"
+                  :fetchLatestSent="resolveLatestSent"
                   :onSend="handleInlineSend"
                   :onClose="() => { inlineComposeMode = null }"
                   :onOpenFullEditor="handleOpenFullEditor"
@@ -821,6 +879,7 @@ onBeforeUnmount(() => {
               :mail="curMail"
               :mode="inlineComposeMode"
               :allowEditFrom="allowEditFrom"
+              :fetchLatestSent="resolveLatestSent"
               :onSend="handleInlineSend"
               :onClose="() => { inlineComposeMode = null }"
               :onOpenFullEditor="handleOpenFullEditor"

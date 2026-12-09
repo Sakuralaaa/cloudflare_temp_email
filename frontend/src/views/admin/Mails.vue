@@ -25,6 +25,17 @@ const sendAdminMail = async (payload) => {
     })
 }
 
+const fetchAdminLatestSent = async (fromAddr, toAddr, receivedMail, pickLatestSentMatch) => {
+    try {
+        const params = new URLSearchParams({ limit: '20', offset: '0' })
+        if (fromAddr) params.set('address', fromAddr)
+        const res = await api.fetch(`/admin/sendbox?${params}`, { showLoading: false })
+        return pickLatestSentMatch(res?.results || [], toAddr, receivedMail)
+    } catch {
+        return null
+    }
+}
+
 const handleAdminReply = (mail, model) => {
     adminSendMailModel.value = {
         ...model,
@@ -370,6 +381,7 @@ const deleteMail = async (curMailId) => {
             :showReply="true"
             :allowEditFrom="true"
             :sendMailHandler="sendAdminMail"
+            :fetchLatestSentHandler="fetchAdminLatestSent"
             :onReplyMail="onCompose ? handleAdminReply : null"
             :onForwardMail="onCompose ? handleAdminForward : null"
             :fetchMailData="fetchMailData"

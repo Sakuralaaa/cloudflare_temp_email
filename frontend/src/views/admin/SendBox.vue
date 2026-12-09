@@ -20,6 +20,13 @@ const fetchData = async (limit, offset) => {
 const deleteSenboxMail = async (curMailId) => {
     await api.fetch(`/admin/sendbox/${curMailId}`, { method: 'DELETE' });
 };
+
+const sendAdminMail = async (payload) => {
+    await api.fetch(`/admin/send_mail`, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+    });
+};
 </script>
 
 <template>
@@ -31,7 +38,8 @@ const deleteSenboxMail = async (curMailId) => {
             </n-button>
         </n-input-group>
         <SendBox style="margin-top: 10px;" :enableUserDeleteEmail="true" :deleteMail="deleteSenboxMail"
-            :fetchMailData="fetchData" :showEMailFrom="true" />
+            :fetchMailData="fetchData" :showEMailFrom="true" :showReply="true" :allowEditFrom="true"
+            :sendMailHandler="sendAdminMail" />
     </div>
 </template>
 

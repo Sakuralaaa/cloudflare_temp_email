@@ -1,13 +1,17 @@
 <script setup>
 import { watch, onMounted, ref, computed } from "vue";
 import { useMessage } from 'naive-ui'
+import DOMPurify from 'dompurify'
 import { useScopedI18n } from '@/i18n/app'
 import { useGlobalState } from '../store'
 import { useIsMobile } from '../utils/composables'
 import { utcToLocalDate } from '../utils';
+import { api } from '../api'
+import InlineReplyComposer from './InlineReplyComposer.vue'
 import {
   SendOutlined, RefreshRound, ChecklistRtlRound, CloseRound,
-  DeleteOutlineRound, CodeRound, ArrowBackIosNewFilled
+  DeleteOutlineRound, CodeRound, ArrowBackIosNewFilled,
+  ReplyFilled, ForwardFilled
 } from '@vicons/material'
 
 const message = useMessage()
@@ -33,9 +37,25 @@ const props = defineProps({
     default: () => { },
     required: false
   },
+  showReply: {
+    type: Boolean,
+    default: true,
+    required: false
+  },
+  allowEditFrom: {
+    type: Boolean,
+    default: false,
+    required: false
+  },
+  sendMailHandler: {
+    type: Function,
+    default: null,
+    required: false
+  },
 })
 
-const { mailboxSplitSize, loading, useUTCDate } = useGlobalState()
+const { mailboxSplitSize, loading, useUTCDate, preferredLocale } = useGlobalState()
+const isZh = computed(() => (preferredLocale.value || navigator.language || '').toLowerCase().startsWith('zh'))
 const data = ref([])
 
 const count = ref(0)
@@ -43,11 +63,43 @@ const page = ref(1)
 const pageSize = ref(20)
 
 const curMail = ref(null);
+const inlineComposeMode = ref(null); // null | 'followup' | 'forward'
+watch(() => curMail.value?.id, () => {
+  inlineComposeMode.value = null;
+});
 const mobileReaderVisible = computed({
   get: () => Boolean(curMail.value),
   set: (v) => { if (!v) curMail.value = null; }
 });
 const showCode = ref(false)
+
+const sanitizedCurrentHtml = computed(() => {
+  if (!curMail.value?.is_html) return ''
+  return DOMPurify.sanitize(curMail.value.content || '')
+})
+
+const handleInlineSend = async (payload) => {
+  if (props.sendMailHandler) {
+    await props.sendMailHandler(payload);
+  } else {
+    await api.fetch('/api/send_mail', {
+      method: 'POST',
+      body: JSON.stringify({
+        from_name: payload.from_name,
+        to_name: payload.to_name,
+        to_mail: payload.to_mail,
+        subject: payload.subject,
+        is_html: payload.is_html,
+        content: payload.content,
+      }),
+    });
+  }
+  page.value = 1;
+  await refresh();
+  if (data.value.length > 0 && !isMobile.value) {
+    curMail.value = data.value[0];
+  }
+};
 
 const multiActionMode = ref(false)
 const showMultiActionDelete = ref(false)
@@ -70,18 +122,28 @@ const refresh = async () => {
       try {
         const parsed = JSON.parse(item.raw);
         if (parsed.version == "v2") {
+          item.from_name = parsed.from_name || '';
+          item.to_email_bare = parsed.to_mail || '';
+          item.to_name_bare = parsed.to_name || '';
           item.to_mail = parsed.to_name ? `${parsed.to_name} <${parsed.to_mail}>` : parsed.to_mail;
           item.subject = parsed.subject;
-          item.is_html = parsed.is_html;
+          item.is_html = Boolean(parsed.is_html);
           item.content = parsed.content;
+          item.message = parsed.is_html ? parsed.content : '';
+          item.text = parsed.is_html ? '' : (parsed.content || '');
+          item.source = parsed.from_name ? `${parsed.from_name} <${item.address}>` : item.address;
           item.raw = JSON.stringify(parsed, null, 2);
         } else {
           item.to_mail = parsed?.personalizations?.map(
             (p) => p.to?.map((toItem) => toItem.email).join(',')
           ).join(';');
+          item.to_email_bare = item.to_mail;
           item.subject = parsed.subject;
           item.is_html = (parsed.content[0]?.type != 'text/plain');
           item.content = parsed.content[0]?.value;
+          item.message = item.is_html ? item.content : '';
+          item.text = item.is_html ? '' : (item.content || '');
+          item.source = item.address;
           item.raw = JSON.stringify(parsed, null, 2);
         }
       } catch (error) {
@@ -254,6 +316,14 @@ onMounted(async () => {
                 <div class="meta-time">{{ utcToLocalDate(curMail.created_at, useUTCDate) }} · #{{ curMail.id }}</div>
               </div>
               <div class="reader-actions">
+                <n-button v-if="showReply" size="small" type="primary" secondary @click="inlineComposeMode = 'followup'">
+                  <template #icon><n-icon :component="ReplyFilled" /></template>
+                  {{ isZh ? '继续回复 / 跟进' : 'Follow up' }}
+                </n-button>
+                <n-button v-if="showReply" size="small" secondary @click="inlineComposeMode = 'forward'">
+                  <template #icon><n-icon :component="ForwardFilled" /></template>
+                  {{ isZh ? '转发' : 'Forward' }}
+                </n-button>
                 <n-button size="small" secondary @click="showCode = !showCode">
                   <template #icon><n-icon :component="CodeRound" /></template>
                   {{ t('showCode') }}
@@ -271,8 +341,16 @@ onMounted(async () => {
               <div class="reader-content">
                 <pre v-if="showCode">{{ curMail.raw }}</pre>
                 <pre v-else-if="!curMail.is_html">{{ curMail.content }}</pre>
-                <div v-else v-html="curMail.content"></div>
+                <div v-else v-html="sanitizedCurrentHtml"></div>
               </div>
+              <InlineReplyComposer
+                v-if="showReply && inlineComposeMode && curMail"
+                :mail="curMail"
+                :mode="inlineComposeMode"
+                :allowEditFrom="allowEditFrom"
+                :onSend="handleInlineSend"
+                :onClose="() => { inlineComposeMode = null }"
+              />
             </div>
             <div v-else class="empty-state">
               <div class="empty-icon large"><n-icon :component="SendOutlined" :size="32" /></div>
@@ -320,6 +398,13 @@ onMounted(async () => {
               <span>{{ t('back') || 'Back' }}</span>
             </button>
             <div class="reader-actions compact">
+              <n-button v-if="showReply" size="tiny" type="primary" secondary @click="inlineComposeMode = 'followup'">
+                <template #icon><n-icon :component="ReplyFilled" /></template>
+                {{ isZh ? '跟进' : 'Reply' }}
+              </n-button>
+              <n-button v-if="showReply" size="tiny" secondary @click="inlineComposeMode = 'forward'">
+                <template #icon><n-icon :component="ForwardFilled" /></template>
+              </n-button>
               <n-button size="tiny" secondary @click="showCode = !showCode">
                 <template #icon><n-icon :component="CodeRound" /></template>
               </n-button>
@@ -343,8 +428,16 @@ onMounted(async () => {
             <div class="reader-content">
               <pre v-if="showCode">{{ curMail.raw }}</pre>
               <pre v-else-if="!curMail.is_html">{{ curMail.content }}</pre>
-              <div v-else v-html="curMail.content"></div>
+              <div v-else v-html="sanitizedCurrentHtml"></div>
             </div>
+            <InlineReplyComposer
+              v-if="showReply && inlineComposeMode && curMail"
+              :mail="curMail"
+              :mode="inlineComposeMode"
+              :allowEditFrom="allowEditFrom"
+              :onSend="handleInlineSend"
+              :onClose="() => { inlineComposeMode = null }"
+            />
           </div>
         </div>
       </n-drawer>
