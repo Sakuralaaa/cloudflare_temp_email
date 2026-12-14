@@ -120,7 +120,7 @@ const sendMailByResend = async (
             attachments: attachments.map((item) => ({
                 filename: item.filename,
                 content: item.content,
-                ...(item.content_type ? { content_type: item.content_type } : {}),
+                ...(item.content_type ? { contentType: item.content_type } : {}),
             })),
         } : {}),
     });

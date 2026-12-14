@@ -10,6 +10,9 @@ const getAdminSendMailErrorMessage = (
     error: unknown
 ): string => {
     const message = error instanceof Error ? error.message : "";
+    if (message.startsWith("Resend error:")) {
+        return message;
+    }
     return Object.values(msgs).includes(message)
         ? message
         : msgs.OperationFailedMsg;
