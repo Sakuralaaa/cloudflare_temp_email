@@ -74,11 +74,31 @@ export const sendMailByBinding = async (
     });
 }
 
+type SendMailAttachment = {
+    filename: string;
+    content: string; // base64 string
+    content_type?: string;
+    size?: number;
+}
+
+const normalizeAttachments = (attachments?: SendMailAttachment[]): SendMailAttachment[] => {
+    if (!Array.isArray(attachments)) return [];
+    return attachments
+        .filter((item) => item && typeof item.filename === "string" && item.filename.trim() && typeof item.content === "string" && item.content.length > 0)
+        .map((item) => ({
+            filename: item.filename.trim(),
+            content: item.content,
+            ...(item.content_type ? { content_type: item.content_type } : {}),
+            ...(typeof item.size === "number" ? { size: item.size } : {}),
+        }));
+}
+
 const sendMailByResend = async (
     c: Context<HonoCustomType>, address: string,
     reqJson: {
         from_name: string, to_mail: string, to_name: string,
-        subject: string, content: string, is_html: boolean
+        subject: string, content: string, is_html: boolean,
+        attachments?: SendMailAttachment[],
     }
 ): Promise<void> => {
     const mailDomain = getMailDomain(address);
@@ -86,6 +106,7 @@ const sendMailByResend = async (
         `RESEND_TOKEN_${mailDomain.replace(/\./g, "_").toUpperCase()}`
     ] || c.env.RESEND_TOKEN;
     const resend = new Resend(token);
+    const attachments = normalizeAttachments(reqJson.attachments);
     const { data, error } = await resend.emails.send({
         from: reqJson.from_name ? `${reqJson.from_name} <${address}>` : address,
         to: reqJson.to_name ? `${reqJson.to_name} <${reqJson.to_mail}>` : reqJson.to_mail,
@@ -94,7 +115,14 @@ const sendMailByResend = async (
             html: reqJson.content,
         } : {
             text: reqJson.content,
-        })
+        }),
+        ...(attachments.length > 0 ? {
+            attachments: attachments.map((item) => ({
+                filename: item.filename,
+                content: item.content,
+                ...(item.content_type ? { content_type: item.content_type } : {}),
+            })),
+        } : {}),
     });
     if (error) {
         throw new Error(`Resend error: ${error.name} ${error.message}`);
@@ -132,7 +160,8 @@ export const sendMail = async (
     c: Context<HonoCustomType>, address: string,
     reqJson: {
         from_name: string, to_mail: string, to_name: string,
-        subject: string, content: string, is_html: boolean
+        subject: string, content: string, is_html: boolean,
+        attachments?: SendMailAttachment[],
     },
     options?: {
         isAdmin?: boolean
@@ -228,13 +257,20 @@ export const sendMail = async (
     }
     // update address updated_at
     updateAddressUpdatedAt(c, address);
-    // save to sendbox
+    // save to sendbox (store attachment metadata only, never base64 file bytes)
     try {
         const reqIp = c.req.raw.headers.get("cf-connecting-ip")
         const geoData = new GeoData(reqIp, c.req.raw.cf as any);
+        const { attachments, ...restReqJson } = reqJson;
+        const attachmentMeta = normalizeAttachments(attachments).map((item) => ({
+            filename: item.filename,
+            ...(item.content_type ? { content_type: item.content_type } : {}),
+            ...(typeof item.size === "number" ? { size: item.size } : {}),
+        }));
         const body = {
             version: "v2",
-            ...reqJson,
+            ...restReqJson,
+            ...(attachmentMeta.length > 0 ? { attachments: attachmentMeta } : {}),
             geoData: geoData,
         };
         const { success: success2 } = await c.env.DB.prepare(

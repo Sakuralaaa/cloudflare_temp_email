@@ -11,7 +11,7 @@ import InlineReplyComposer from './InlineReplyComposer.vue'
 import {
   SendOutlined, RefreshRound, ChecklistRtlRound, CloseRound,
   DeleteOutlineRound, CodeRound, ArrowBackIosNewFilled,
-  ReplyFilled, ForwardFilled
+  ReplyFilled, ForwardFilled, AttachFileRound
 } from '@vicons/material'
 
 const message = useMessage()
@@ -78,6 +78,12 @@ const sanitizedCurrentHtml = computed(() => {
   return DOMPurify.sanitize(curMail.value.content || '')
 })
 
+const formatFileSize = (bytes) => {
+  if (!bytes || bytes < 1024) return `${bytes || 0} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
 const handleInlineSend = async (payload) => {
   if (props.sendMailHandler) {
     await props.sendMailHandler(payload);
@@ -91,6 +97,9 @@ const handleInlineSend = async (payload) => {
         subject: payload.subject,
         is_html: payload.is_html,
         content: payload.content,
+        ...(Array.isArray(payload.attachments) && payload.attachments.length > 0
+          ? { attachments: payload.attachments }
+          : {}),
       }),
     });
   }
@@ -132,6 +141,7 @@ const refresh = async () => {
           item.message = parsed.is_html ? parsed.content : '';
           item.text = parsed.is_html ? '' : (parsed.content || '');
           item.source = parsed.from_name ? `${parsed.from_name} <${item.address}>` : item.address;
+          item.attachments = Array.isArray(parsed.attachments) ? parsed.attachments : [];
           item.raw = JSON.stringify(parsed, null, 2);
         } else {
           item.to_mail = parsed?.personalizations?.map(
@@ -314,6 +324,13 @@ onMounted(async () => {
                 <div><strong>FROM:</strong> {{ curMail.address }}</div>
                 <div><strong>TO:</strong> {{ curMail.to_mail }}</div>
                 <div class="meta-time">{{ utcToLocalDate(curMail.created_at, useUTCDate) }} · #{{ curMail.id }}</div>
+                <div v-if="curMail.attachments && curMail.attachments.length > 0" class="sent-attachments">
+                  <span v-for="(att, idx) in curMail.attachments" :key="idx" class="sent-att-chip">
+                    <n-icon :component="AttachFileRound" :size="13" />
+                    <span>{{ att.filename }}</span>
+                    <span v-if="att.size" class="sent-att-size">({{ formatFileSize(att.size) }})</span>
+                  </span>
+                </div>
               </div>
               <div class="reader-actions">
                 <n-button v-if="showReply" size="small" type="primary" secondary @click="inlineComposeMode = 'followup'">
@@ -735,5 +752,29 @@ pre {
   flex: 1;
   overflow-y: auto;
   padding: 16px;
+}
+
+.sent-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.sent-att-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--app-border);
+  background: var(--app-surface-subtle);
+  font-size: 12px;
+  color: var(--app-text-secondary);
+}
+
+.sent-att-size {
+  color: var(--app-text-tertiary);
+  font-size: 11px;
 }
 </style>

@@ -5,7 +5,7 @@ import { useMessage } from 'naive-ui'
 import DOMPurify from 'dompurify'
 import {
   ReplyFilled, ForwardFilled, SendRound, CloseRound,
-  OpenInNewRound, MoreHorizRound
+  OpenInNewRound, MoreHorizRound, AttachFileRound
 } from '@vicons/material'
 import { useGlobalState } from '../store'
 import { utcToLocalDate } from '../utils'
@@ -53,12 +53,91 @@ const fromNameCache = useLocalStorage('inlineReplyFromNameCache', {})
 
 const rootEl = ref(null)
 const bodyInputRef = ref(null)
+const fileInputRef = ref(null)
 const sending = ref(false)
 const showQuotedPreview = ref(true)
 const includeQuote = ref(true)
 const showExtraHeaders = ref(false)
 const latestSentMail = ref(null)
 const quoteSourceMode = ref('original') // 'original' | 'latestSent'
+const attachments = ref([]) // [{ id, filename, content (base64), content_type, size }]
+
+const MAX_ATTACHMENT_COUNT = 5
+const MAX_SINGLE_FILE_BYTES = 10 * 1024 * 1024
+const MAX_TOTAL_BYTES = 15 * 1024 * 1024
+
+const formatFileSize = (bytes) => {
+  if (!bytes || bytes < 1024) return `${bytes || 0} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
+const readFileAsBase64 = (file) => new Promise((resolve, reject) => {
+  const reader = new FileReader()
+  reader.onload = () => {
+    const result = String(reader.result || '')
+    const commaIdx = result.indexOf(',')
+    resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result)
+  }
+  reader.onerror = () => reject(new Error(isZh.value ? '读取文件失败' : 'Failed to read file'))
+  reader.readAsDataURL(file)
+})
+
+const addFiles = async (fileList) => {
+  const files = Array.from(fileList || [])
+  if (!files.length) return
+  for (const file of files) {
+    if (attachments.value.length >= MAX_ATTACHMENT_COUNT) {
+      message.warning(isZh.value ? `最多只能添加 ${MAX_ATTACHMENT_COUNT} 个附件` : `Max ${MAX_ATTACHMENT_COUNT} attachments`)
+      break
+    }
+    if (file.size > MAX_SINGLE_FILE_BYTES) {
+      message.error(isZh.value ? `「${file.name}」超过 10 MB 限制` : `"${file.name}" exceeds 10 MB limit`)
+      continue
+    }
+    const currentTotal = attachments.value.reduce((acc, a) => acc + (a.size || 0), 0)
+    if (currentTotal + file.size > MAX_TOTAL_BYTES) {
+      message.error(isZh.value ? '附件总大小不能超过 15 MB' : 'Total attachment size cannot exceed 15 MB')
+      break
+    }
+    try {
+      const base64 = await readFileAsBase64(file)
+      attachments.value.push({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        filename: file.name || `attachment-${attachments.value.length + 1}`,
+        content: base64,
+        content_type: file.type || 'application/octet-stream',
+        size: file.size,
+      })
+    } catch (err) {
+      message.error(err?.message || (isZh.value ? '附件读取失败' : 'Failed to read attachment'))
+    }
+  }
+}
+
+const handleFileChange = async (e) => {
+  await addFiles(e?.target?.files)
+  if (e?.target) e.target.value = ''
+}
+
+const triggerFilePicker = () => {
+  fileInputRef.value?.click?.()
+}
+
+const removeAttachment = (id) => {
+  attachments.value = attachments.value.filter(a => a.id !== id)
+}
+
+const handlePaste = async (e) => {
+  const items = Array.from(e?.clipboardData?.items || [])
+  const pastedFiles = items
+    .filter(item => item.kind === 'file')
+    .map(item => item.getAsFile())
+    .filter(Boolean)
+  if (pastedFiles.length > 0) {
+    await addFiles(pastedFiles)
+  }
+}
 
 const fromMail = ref('')
 const fromName = ref('')
@@ -209,6 +288,7 @@ const initFields = () => {
 
   subject.value = formatSubject(m.subject, props.mode)
   content.value = ''
+  attachments.value = []
   includeQuote.value = true
   showQuotedPreview.value = true
   showExtraHeaders.value = false
@@ -286,6 +366,12 @@ const handleSend = async () => {
 
   sending.value = true
   try {
+    const attachmentPayload = attachments.value.map(a => ({
+      filename: a.filename,
+      content: a.content,
+      content_type: a.content_type,
+      size: a.size,
+    }))
     await props.onSend({
       from_name: trimmedFromName,
       from_mail: from,
@@ -294,9 +380,11 @@ const handleSend = async () => {
       subject: subj,
       is_html: finalBody.isHtml,
       content: finalBody.content,
+      ...(attachmentPayload.length > 0 ? { attachments: attachmentPayload } : {}),
     })
     message.success(isZh.value ? '邮件已发送' : 'Email sent')
     content.value = ''
+    attachments.value = []
     props.onClose()
   } catch (err) {
     message.error(err?.message || (isZh.value ? '发送失败' : 'Failed to send'))
@@ -420,17 +508,34 @@ const handleKeydown = (e) => {
     </div>
 
     <!-- Main Reply Body -->
-    <div class="reply-editor-area">
+    <div class="reply-editor-area" @paste="handlePaste">
       <n-input
         ref="bodyInputRef"
         v-model:value="content"
         type="textarea"
         :autosize="{ minRows: 5, maxRows: 14 }"
         :placeholder="mode === 'forward'
-          ? (isZh ? '可添加转发附言（Ctrl/Cmd + Enter 直接发送）...' : 'Add a message (Ctrl/Cmd + Enter to send)...')
-          : (isZh ? '直接输入回复内容，上方可随时对照原文（Ctrl/Cmd + Enter 发送）...' : 'Write your reply here (Ctrl/Cmd + Enter to send)...')"
+          ? (isZh ? '可添加转发附言（支持直接粘贴截图，Ctrl/Cmd + Enter 发送）...' : 'Add a message (paste images or Ctrl/Cmd + Enter to send)...')
+          : (isZh ? '直接输入回复内容，支持直接粘贴截图（Ctrl/Cmd + Enter 发送）...' : 'Write your reply here (paste images or Ctrl/Cmd + Enter to send)...')"
         class="reply-textarea"
       />
+
+      <!-- Attached files chips -->
+      <div v-if="attachments.length > 0" class="attachment-chips">
+        <div v-for="att in attachments" :key="att.id" class="attachment-chip">
+          <n-icon :component="AttachFileRound" :size="14" class="att-icon" />
+          <span class="att-name" :title="att.filename">{{ att.filename }}</span>
+          <span class="att-size">{{ formatFileSize(att.size) }}</span>
+          <button
+            type="button"
+            class="att-remove-btn"
+            @click="removeAttachment(att.id)"
+            :aria-label="isZh ? '移除附件' : 'Remove attachment'"
+          >
+            <n-icon :component="CloseRound" :size="13" />
+          </button>
+        </div>
+      </div>
 
       <!-- Auto-detected prior sent follow-up banner -->
       <div v-if="mode === 'reply' && latestSentMail" class="sent-chain-banner">
@@ -492,6 +597,23 @@ const handleKeydown = (e) => {
         >
           <template #icon><n-icon :component="SendRound" /></template>
           {{ isZh ? '发送' : 'Send' }}
+        </n-button>
+        <input
+          ref="fileInputRef"
+          type="file"
+          multiple
+          accept="image/*,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv,.zip"
+          class="hidden-file-input"
+          @change="handleFileChange"
+        />
+        <n-button
+          size="small"
+          secondary
+          :disabled="sending || attachments.length >= MAX_ATTACHMENT_COUNT"
+          @click="triggerFilePicker"
+        >
+          <template #icon><n-icon :component="AttachFileRound" /></template>
+          {{ isZh ? '添加附件' : 'Attach' }}<template v-if="attachments.length"> ({{ attachments.length }})</template>
         </n-button>
         <span class="shortcut-hint">Ctrl/⌘ + Enter</span>
       </div>
@@ -746,6 +868,67 @@ const handleKeydown = (e) => {
   color: var(--app-text-secondary);
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.hidden-file-input {
+  display: none;
+}
+
+.attachment-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.attachment-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 8px 4px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--app-border-strong);
+  background: var(--app-surface-subtle);
+  font-size: 12px;
+  color: var(--app-text);
+}
+
+.att-icon {
+  color: var(--app-accent);
+  flex-shrink: 0;
+}
+
+.att-name {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.att-size {
+  color: var(--app-text-tertiary);
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.att-remove-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--app-text-secondary);
+  cursor: pointer;
+  padding: 0;
+}
+
+.att-remove-btn:hover {
+  background: var(--app-surface-hover);
+  color: var(--app-text);
 }
 
 .reply-card-footer {

@@ -385,6 +385,9 @@ const handleInlineSend = async (payload) => {
       subject: payload.subject,
       is_html: payload.is_html,
       content: payload.content,
+      ...(Array.isArray(payload.attachments) && payload.attachments.length > 0
+        ? { attachments: payload.attachments }
+        : {}),
     }),
   });
 };
